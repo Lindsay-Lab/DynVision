@@ -118,6 +118,28 @@ All notable changes to DynVision will be documented in this file.
 - **`tests/base/test_recurrence_target_middle.py`**: the `'middle'` target guard.
 
 ### Fixed
+- **Layer statistics are averaged and stored in float32 (affects new test
+  runs)**: `StorageBuffer.store_responses` cast responses to float16 before it
+  reduced them to layer means, so a stored mean kept about three significant
+  digits. After the pre-stimulus level is subtracted, a weakly driven
+  sample's evoked response was a few float16 steps high, and per-sample peak
+  ratios became ratios of small step counts (up to 29). Layer statistics are
+  now reduced first and kept in float32; `layer_response_avg/std` accumulate
+  in float32. Classifier logits and unit-resolution tensors still follow the
+  `precision` argument. Results tested before keep the rounding; re-run the
+  test to remove it. `tests/base/test_response_precision.py`.
+- **Dynamics metrics are computed per seed, with error bars across seeds**:
+  `calculate_metrics` computed one value per sample and the panels plotted
+  rows that repeated it at every timestep, so the SE shrank by
+  sqrt(n_timesteps) (6-9x). It now takes each metric from the trace averaged
+  over samples, once per (category, seed, parameter value); `metric_table`
+  gives the plots one row per group, and the bars are the SE across seeds.
+  `metric_summary` reports mean and SD over seeds next to the mean, median
+  and SD over single-sample metrics; the manuscript dynamics figures write it
+  beside the figure as `{figure}_metric_summary.csv`.
+- **`peak_time` is measured from stimulus onset**: it was the time since the
+  end of the idle period, which includes `t_intro`; Groen et al. (2022)
+  measure time-to-peak from onset.
 - **The activity loss was zero for every DyRCNN trained since `92f724e`
   (affects trained models)**: that commit made `ActivityLoss` monitor only
   modules marked with `_activity_monitor`, and DyRCNN marks none, so it

@@ -303,3 +303,99 @@ def test_load_responses_needs_dt_in_the_path(tmp_path):
         load_responses(
             [renamed], [csv_file], data_arg_key="tstim", measures=["peak_time"]
         )
+
+
+# --- unit of analysis: the seed ------------------------------------------------
+
+
+def _seeded_interval_table() -> pd.DataFrame:
+    """Two seeds × three samples at dt=2; seed 1 scales its second pulse.
+
+    Sample 2 of each seed responds weakly (first peak 0.05), so its own
+    peak ratio is extreme while the mean trace barely notices it.
+    """
+    frames = []
+    t = (np.arange(20) + 1) * 2.0
+
+    def bump(center, height):
+        return height * np.exp(-0.5 * ((t - center) / 1.0) ** 2)
+
+    for seed, second in ((7000, 0.6), (7001, 0.8)):
+        for sample, (first, gain2) in enumerate(((1.0, 1.0), (1.0, 1.0), (0.05, 6.0))):
+            frames.append(
+                pd.DataFrame(
+                    {
+                        "times_index": np.arange(20),
+                        "sample_index": sample,
+                        "seed": seed,
+                        "tinterval": 8.0,
+                        "label_index": np.where(t > 2.0, 3, -1),
+                        "V1_response_avg": 0.3
+                        + bump(10, first)
+                        + bump(30, second * first * gain2),
+                        "model": "full",
+                    }
+                )
+            )
+    return ensure_time_base(pd.concat(frames, ignore_index=True), dt=2.0)
+
+
+def test_metric_is_one_value_per_seed_from_the_mean_trace():
+    df = _seeded_interval_table()
+    result = pd_mod.calculate_metrics(df, "V1", "tinterval", "model", "peak_ratio")
+    table = pd_mod.metric_table(result, "V1_peak_ratio", "model", "tinterval")
+
+    assert len(table) == 2  # one row per seed, not per sample and timestep
+    by_seed = table.set_index("seed")["V1_peak_ratio"]
+    # mean trace of seed 7000: first peak (1+1+0.05)/3, second (0.6+0.6+0.18)/3
+    assert by_seed[7000] == pytest.approx((0.6 + 0.6 + 0.18) / 2.05, abs=1e-3)
+    assert by_seed[7001] == pytest.approx((0.8 + 0.8 + 0.24) / 2.05, abs=1e-3)
+
+
+def test_metric_summary_reports_spread_over_seeds_and_samples():
+    df = _seeded_interval_table()
+    summary = pd_mod.metric_summary(df, "V1", "tinterval", "model", "peak_ratio")
+
+    assert len(summary) == 1
+    row = summary.iloc[0]
+    seed_values = np.array([1.38 / 2.05, 1.84 / 2.05])
+    assert row["n_seeds"] == 2
+    assert row["mean_over_seeds"] == pytest.approx(seed_values.mean(), abs=1e-3)
+    assert row["sd_over_seeds"] == pytest.approx(seed_values.std(ddof=1), abs=1e-3)
+    # per sample: 0.6, 0.6, 3.6 (weak sample) and 0.8, 0.8, 4.8
+    sample_values = np.array([0.6, 0.6, 3.6, 0.8, 0.8, 4.8])
+    assert row["n_samples"] == 6
+    assert row["median_over_samples"] == pytest.approx(0.8, abs=1e-3)
+    assert row["sd_over_samples"] == pytest.approx(sample_values.std(ddof=1), abs=1e-2)
+
+
+def test_write_metric_summary_names_the_file_after_the_figure(tmp_path):
+    df = _seeded_interval_table()
+    summary = pd_mod.metric_summary(df, "V1", "tinterval", "model", "peak_ratio")
+    path = pd_mod.write_metric_summary(
+        summary, tmp_path / "dynamics.png", "V1", "peak_ratio"
+    )
+    assert path == tmp_path / "dynamics_V1_peak_ratio_summary.csv"
+    assert pd.read_csv(path)["sd_over_samples"].notna().all()
+
+
+@pytest.mark.parametrize("dt", [1.0, 2.0])
+def test_peak_time_is_measured_from_stimulus_onset(dt):
+    """Stimulus from 2 ms, peak at 12 ms: 10 ms after onset, at either dt."""
+    n = int(round(40 / dt))
+    t = (np.arange(n) + 1) * dt
+    df = ensure_time_base(
+        pd.DataFrame(
+            {
+                "times_index": np.arange(n),
+                "sample_index": 0,
+                "contrast": 1.0,
+                "label_index": np.where(t > 2.0, 3, -1),
+                "V1_response_avg": -((t - 12.0) ** 2),
+                "model": "m",
+            }
+        ),
+        dt=dt,
+    )
+    result = pd_mod.calculate_metrics(df, "V1", "contrast", "model", "peak_time")
+    assert result["V1_peak_time"].iloc[0] == pytest.approx(10.0)

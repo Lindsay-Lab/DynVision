@@ -333,13 +333,17 @@ def resolve_measure_columns(
 def layer_response_avg(response: torch.Tensor) -> torch.Tensor:
     """Calculate mean response of layer activations.
 
+    Accumulates and returns float32 whatever the input precision: a mean
+    over thousands of float16 units carries more precision than float16
+    holds.
+
     Args:
         response: Layer response tensor
 
     Returns:
         Mean absolute response tensor of shape [batch_size, n_timesteps]
     """
-    return response.abs().mean(dim=list(range(2, response.dim())))
+    return response.abs().mean(dim=list(range(2, response.dim())), dtype=torch.float32)
 
 
 def layer_response_std(response: torch.Tensor) -> torch.Tensor:
@@ -351,7 +355,7 @@ def layer_response_std(response: torch.Tensor) -> torch.Tensor:
     Returns:
         Standard deviation of absolute response tensor of shape [batch_size, n_timesteps]
     """
-    return response.abs().std(dim=list(range(2, response.dim())))
+    return response.abs().float().std(dim=list(range(2, response.dim())))
 
 
 def time_averaged_response(mean_response: torch.Tensor) -> torch.Tensor:
