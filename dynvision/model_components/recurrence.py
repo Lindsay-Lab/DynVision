@@ -947,10 +947,11 @@ class RecurrentConnectedConv2d(ForwardRecurrenceBase):
         if self.mid_channels is not None:
             init_conv_layer(self.conv2)
 
-        try:
-            self.recurrence._init_parameters()
-        except Exception:
-            pass
+        # A recurrence module without an initializer keeps PyTorch's default
+        # init; an error inside one must surface, not be swallowed.
+        recurrence = getattr(self, "recurrence", None)
+        if recurrence is not None and hasattr(recurrence, "_init_parameters"):
+            recurrence._init_parameters()
 
     def forward_recurrence(
         self,
