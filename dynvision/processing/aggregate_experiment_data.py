@@ -35,9 +35,9 @@ from dynvision.processing.process_test_data import (
 # Configure logger
 logger = logging.getLogger(__name__)
 
-# The resolved config turns a category value "none" (e.g. rctype=none) into
-# None. Written as an empty field it reads back as missing and drops out of
-# every groupby, so the writer stores the string instead.
+# guess_type turns a category value "none" parsed from the model path
+# (e.g. rctype=none) into None. Written as an empty field it reads back as
+# missing and drops out of every groupby, so the writer stores the string.
 NONE_CATEGORY_VALUE = "none"
 handler = logging.StreamHandler()
 formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")

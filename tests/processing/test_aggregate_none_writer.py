@@ -1,7 +1,8 @@
 """A category value 'none' survives aggregation as the string 'none'.
 
-The resolved config turns rctype=none into None; written as an empty field,
-pd.read_csv read it back as missing and groupby dropped the variant.
+guess_type turns rctype=none, parsed from the model path, into None; written
+as an empty field, pd.read_csv read it back as missing and groupby dropped
+the variant.
 """
 
 import pandas as pd
