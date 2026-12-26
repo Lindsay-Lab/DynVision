@@ -40,7 +40,7 @@ from dynvision.utils import (  # noqa: F401
     log_section,
     format_value,
 )
-from dynvision.utils.checkpoint_to_statedict import get_best_checkpoint
+from dynvision.utils.checkpoint_to_statedict import get_latest_checkpoint
 
 # Import the Pydantic parameter classes
 from dynvision.params import TrainingParams
@@ -327,7 +327,7 @@ class CallbackManager:
             save_last,
         )
 
-        # Return a representative checkpoint path for get_best_checkpoint
+        # Return a representative checkpoint path for get_latest_checkpoint
         # The actual checkpoint filename will be determined by PyTorch Lightning
         checkpoint_path = dirpath / f"{base_stem}.ckpt"
         return checkpoint_path
@@ -581,7 +581,8 @@ class TrainingOrchestrator:
         """Run the complete training pipeline with comprehensive error handling.
 
         Loading Logic:
-        - If Lightning checkpoint exists: Resume from checkpoint (includes model, optimizer, epoch)
+        - If a Lightning checkpoint exists in the checkpoint dir: resume from the
+          latest one by epoch (includes model, optimizer, epoch)
         - If no checkpoint: Load from state dict (fresh training start)
         """
         with self.training_context():
@@ -592,6 +593,9 @@ class TrainingOrchestrator:
                     model_name = str(relative_path.with_suffix(""))
                 except (IndexError, ValueError):
                     model_name = output_path.name.removesuffix(output_path.suffix)
+                # Checkpoint files are named after the output file stem
+                # ("trained"), never the directory hierarchy above it.
+                checkpoint_stem = output_path.name.removesuffix(output_path.suffix)
 
                 # Initialize logger
                 # WANDB_DIR is no longer set as an import-time side effect of
@@ -620,8 +624,8 @@ class TrainingOrchestrator:
                 )
 
                 # Check for existing Lightning checkpoint FIRST (before loading anything)
-                existing_checkpoint = get_best_checkpoint(
-                    checkpoint_path.parent, model_name, raise_error=False
+                existing_checkpoint = get_latest_checkpoint(
+                    checkpoint_path.parent, checkpoint_stem, raise_error=False
                 )
 
                 if existing_checkpoint:
@@ -641,7 +645,7 @@ class TrainingOrchestrator:
                     ckpt_path = existing_checkpoint
                     checkpoint_entries.extend(
                         [
-                            ("mode", "resume", None),
+                            ("mode", "resume", "latest checkpoint by epoch"),
                             ("checkpoint", format_value(existing_checkpoint), None),
                             (
                                 "weight_source",

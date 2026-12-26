@@ -148,6 +148,86 @@ def get_best_checkpoint(
     return best_checkpoint
 
 
+LATEST_EPOCH_LOSS_PATTERN = re.compile(
+    r"-(?:(?:best|epoch|last)-)?(\d+)-(nan|inf|\d+(?:\.\d+)?)(?:-v\d+)?\.ckpt$",
+    re.IGNORECASE,
+)
+
+
+def get_latest_checkpoint(
+    checkpoint_dir: Path,
+    model_identifier: str,
+    pattern: Optional[str] = None,
+    raise_error: bool = True,
+) -> Optional[Path]:
+    """Find the checkpoint with the highest epoch number.
+
+    Matches every checkpoint naming convention produced during training:
+    ``{identifier}-best-<epoch>-<loss>.ckpt``,
+    ``{identifier}-epoch-<epoch>-<loss>.ckpt``,
+    ``{identifier}-last-<epoch>-<loss>.ckpt``, and the failure checkpoint
+    ``{identifier}-<epoch>-<loss>.ckpt`` (loss may be ``nan``/``inf``).
+
+    Epoch ties are broken by most recent modification time, then by sorted
+    order, so the result is deterministic.
+
+    Args:
+        checkpoint_dir: Directory containing checkpoints
+        model_identifier: Base stem of the checkpoint files (e.g. "trained"),
+            not a path — filenames never contain the directory hierarchy
+        pattern: Custom regex with the epoch in group 1 (overrides default)
+        raise_error: Raise FileNotFoundError when no checkpoint matches
+
+    Returns:
+        Path to the latest checkpoint, or None if none found and raise_error=False
+
+    Raises:
+        FileNotFoundError: If no matching checkpoints found and raise_error
+        ValueError: If checkpoint directory does not exist
+    """
+    if not checkpoint_dir.exists():
+        raise ValueError(f"Checkpoint directory does not exist: {checkpoint_dir}")
+
+    logger.debug(f"Searching for checkpoints in: {checkpoint_dir}")
+    logger.debug(f"Model identifier: {model_identifier}")
+
+    regex = pattern or (
+        rf"{re.escape(model_identifier)}{LATEST_EPOCH_LOSS_PATTERN.pattern}"
+    )
+    compiled_pattern = re.compile(regex, re.IGNORECASE)
+
+    latest_checkpoint = None
+    latest_epoch = -1
+    latest_mtime = -1.0
+
+    for checkpoint_path in sorted(checkpoint_dir.glob("*.ckpt")):
+        match = compiled_pattern.fullmatch(checkpoint_path.name)
+        if not match:
+            continue
+        epoch = int(match.group(1))
+        try:
+            mtime = checkpoint_path.stat().st_mtime
+        except FileNotFoundError:
+            mtime = 0.0
+        if epoch > latest_epoch or (epoch == latest_epoch and mtime > latest_mtime):
+            latest_epoch = epoch
+            latest_mtime = mtime
+            latest_checkpoint = checkpoint_path
+
+    if latest_checkpoint is None and raise_error:
+        available_files = [f.name for f in checkpoint_dir.glob("*.ckpt")]
+        raise FileNotFoundError(
+            f"No checkpoint files found for model identifier: {model_identifier}\n"
+            f"Available files: {available_files}\n"
+            f"Pattern used: {regex}"
+        )
+
+    logger.info(
+        f"Selected latest checkpoint: {latest_checkpoint} (epoch {latest_epoch})"
+    )
+    return latest_checkpoint
+
+
 def extract_epoch_from_filename(filename: str) -> Optional[int]:
     """Attempt to extract epoch information from a checkpoint filename."""
 
