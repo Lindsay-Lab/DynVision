@@ -572,7 +572,8 @@ class SelfConnection(RecurrenceBase):
         """Initialize parameters."""
         with torch.no_grad():
             nn.init.uniform_(self.weight, -self.max_weight_init, self.max_weight_init)
-            if self.bias is not None:
+            # self.bias stays the bool False when the bias is off.
+            if isinstance(self.bias, torch.Tensor):
                 nn.init.zeros_(self.bias)
 
 

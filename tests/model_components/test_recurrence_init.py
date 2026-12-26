@@ -69,6 +69,18 @@ def test_null_input_gives_no_activity_at_init(recurrence_type):
     assert max(float(a) for a in activity) == 0.0
 
 
+@pytest.mark.parametrize("recurrence_type", RECURRENCE_TYPES)
+def test_a_recurrence_without_bias_initializes(recurrence_type):
+    """The RCC no longer swallows initializer errors, so bias=False must init."""
+    model = DyRCNNx8(
+        input_dims=(4, 3, 32, 32),
+        n_classes=10,
+        recurrence_type=recurrence_type,
+        bias=False,
+    )
+    model._init_parameters()
+
+
 def test_an_error_in_a_recurrence_initializer_surfaces():
     layer = RecurrentConnectedConv2d(
         in_channels=4,
