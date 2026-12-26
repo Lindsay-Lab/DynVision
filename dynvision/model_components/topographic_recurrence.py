@@ -248,6 +248,8 @@ class LocalLateralConnection(LightningModule):
         nn.init.uniform_(
             self.conv.weight, a=-self.max_weight_init, b=self.max_weight_init
         )
+        if self.conv.bias is not None:
+            nn.init.zeros_(self.conv.bias)
 
     def optimized_layer_to_plane(self, layer: torch.Tensor) -> torch.Tensor:
         """
@@ -364,14 +366,26 @@ class LocalSeparableConnection(LightningModule):
             bias=bias,
         )
 
-        # Initialize weights
-        nn.init.uniform_(
-            self.patchy_conv.weight, a=-max_weight_init, b=max_weight_init
-        )
+        self.max_weight_init = max_weight_init
+        self._init_parameters()
 
         logger.info(
             f"Initialized LocalSeparableConnection with {in_channels} channels"
         )
+
+    def _init_parameters(self):
+        """Both stages: U(+-max_weight_init) weights, zero biases.
+
+        Without this method, ``RecurrentConnectedConv2d._init_parameters``
+        found no initializer for this module, and the local stage kept
+        PyTorch's default init (weights up to about +-0.3, non-zero biases).
+        """
+        self.local_conv._init_parameters()
+        nn.init.uniform_(
+            self.patchy_conv.weight, a=-self.max_weight_init, b=self.max_weight_init
+        )
+        if self.patchy_conv.bias is not None:
+            nn.init.zeros_(self.patchy_conv.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Efficient computation with mixed precision

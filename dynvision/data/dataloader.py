@@ -30,8 +30,8 @@ from dynvision.utils import alias_kwargs, filter_kwargs
 logger = logging.getLogger(__name__)
 
 
-# JIT-compiled helper functions
-@torch.jit.script
+# Helper functions. They were decorated with torch.jit.script, which torch
+# 2.16 removed; they are plain tensor slicing and need no compilation.
 def _fill_tensor_period(
     output_data: torch.Tensor,
     output_labels: torch.Tensor,
@@ -40,18 +40,17 @@ def _fill_tensor_period(
     start_idx: int,
     duration: int,
 ) -> int:
-    """JIT-compiled function for filling any tensor period (intro, stimulus, outro)."""
+    """Fill one time period (intro, stimulus, outro) of the output tensors."""
     end_idx = start_idx + duration
     output_data[:, start_idx:end_idx] = input_data
     output_labels[:, start_idx:end_idx] = input_labels
     return end_idx
 
 
-@torch.jit.script
 def _expand_tensor_optimized(
     tensor: torch.Tensor, repeat_dim: int, n_repeats: int
 ) -> torch.Tensor:
-    """JIT-compiled optimized tensor expansion."""
+    """Expand ``tensor`` along ``repeat_dim`` to ``n_repeats`` without copying."""
     shape = list(tensor.shape)
     shape[repeat_dim] = n_repeats
     return tensor.expand(shape)

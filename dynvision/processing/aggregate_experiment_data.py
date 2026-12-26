@@ -34,6 +34,11 @@ from dynvision.processing.process_test_data import (
 
 # Configure logger
 logger = logging.getLogger(__name__)
+
+# guess_type turns a category value "none" parsed from the model path
+# (e.g. rctype=none) into None. Written as an empty field it reads back as
+# missing and drops out of every groupby, so the writer stores the string.
+NONE_CATEGORY_VALUE = "none"
 handler = logging.StreamHandler()
 formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 handler.setFormatter(formatter)
@@ -156,7 +161,11 @@ def load_test_data_with_metadata(
 
     # Add category column
     if category:
-        df[category_col_name] = metadata.category_value
+        df[category_col_name] = (
+            NONE_CATEGORY_VALUE
+            if metadata.category_value is None
+            else metadata.category_value
+        )
         used_columns.add(category_col_name)
 
     # Add status if present

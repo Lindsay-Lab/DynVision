@@ -572,7 +572,8 @@ class SelfConnection(RecurrenceBase):
         """Initialize parameters."""
         with torch.no_grad():
             nn.init.uniform_(self.weight, -self.max_weight_init, self.max_weight_init)
-            if self.bias is not None:
+            # self.bias stays the bool False when the bias is off.
+            if isinstance(self.bias, torch.Tensor):
                 nn.init.zeros_(self.bias)
 
 
@@ -947,10 +948,11 @@ class RecurrentConnectedConv2d(ForwardRecurrenceBase):
         if self.mid_channels is not None:
             init_conv_layer(self.conv2)
 
-        try:
-            self.recurrence._init_parameters()
-        except Exception:
-            pass
+        # A recurrence module without an initializer keeps PyTorch's default
+        # init; an error inside one must surface, not be swallowed.
+        recurrence = getattr(self, "recurrence", None)
+        if recurrence is not None and hasattr(recurrence, "_init_parameters"):
+            recurrence._init_parameters()
 
     def forward_recurrence(
         self,
