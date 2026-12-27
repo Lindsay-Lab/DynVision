@@ -16,7 +16,6 @@ import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from collections import OrderedDict
 import torch
-import torch.jit
 from torch.utils.data import DataLoader
 
 from dynvision.data.operations import (
@@ -30,8 +29,9 @@ from dynvision.utils import alias_kwargs, filter_kwargs
 logger = logging.getLogger(__name__)
 
 
-# JIT-compiled helper functions
-@torch.jit.script
+# Tensor helpers. They were @torch.jit.script functions; torch 2.16 removed
+# torch.jit.script, and both are a slice assignment and an expand that eager
+# mode runs as fast.
 def _fill_tensor_period(
     output_data: torch.Tensor,
     output_labels: torch.Tensor,
@@ -40,18 +40,17 @@ def _fill_tensor_period(
     start_idx: int,
     duration: int,
 ) -> int:
-    """JIT-compiled function for filling any tensor period (intro, stimulus, outro)."""
+    """Fill one tensor period (intro, stimulus, outro); return its end index."""
     end_idx = start_idx + duration
     output_data[:, start_idx:end_idx] = input_data
     output_labels[:, start_idx:end_idx] = input_labels
     return end_idx
 
 
-@torch.jit.script
 def _expand_tensor_optimized(
     tensor: torch.Tensor, repeat_dim: int, n_repeats: int
 ) -> torch.Tensor:
-    """JIT-compiled optimized tensor expansion."""
+    """Expand ``tensor`` to ``n_repeats`` along ``repeat_dim`` without copying."""
     shape = list(tensor.shape)
     shape[repeat_dim] = n_repeats
     return tensor.expand(shape)
