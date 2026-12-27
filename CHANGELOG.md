@@ -147,8 +147,8 @@ All notable changes to DynVision will be documented in this file.
   over samples, once per (category, seed, parameter value); `metric_table`
   gives the plots one row per group, and the bars are the SE across seeds.
   `metric_summary` reports mean and SD over seeds next to the mean, median
-  and SD over single-sample metrics; the manuscript dynamics figures write it
-  beside the figure as `{figure}_metric_summary.csv`.
+  and SD over single-sample metrics; `write_metric_summary` writes it beside
+  a figure as `{figure stem}_{layer}_{metric}_summary.csv`.
 - **`peak_time` is measured from stimulus onset**: it was the time since the
   end of the idle period, which includes `t_intro`; Groen et al. (2022)
   measure time-to-peak from onset.
