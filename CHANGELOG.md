@@ -118,6 +118,18 @@ All notable changes to DynVision will be documented in this file.
 - **`tests/base/test_recurrence_target_middle.py`**: the `'middle'` target guard.
 
 ### Fixed
+- **Training resumes from the latest checkpoint by epoch**: the resume lookup
+  passed the relative model path as the checkpoint identifier, but checkpoint
+  files are named after the output stem (`trained`), so no file matched and
+  every rerun, also after a crash, started from `init.pt`. `train_model.py`
+  now resumes from the highest-epoch checkpoint
+  (`checkpoint_to_statedict.get_latest_checkpoint`; the state-dict export
+  keeps best-by-loss). A rerun of a completed training therefore resumes at
+  `max_epochs` and trains no further; delete the run's `trained*.ckpt` files
+  to train from `init.pt` again. `tests/utils/test_checkpoint_resume.py`.
+- **Long snakecharm commands no longer exceed the file-name limit**: a command
+  longer than 200 characters names its log after its first 120 characters
+  plus a hash of the whole command.
 - **Layer statistics are averaged and stored in float32 (affects new test
   runs)**: `StorageBuffer.store_responses` cast responses to float16 before it
   reduced them to layer means, so a stored mean kept about three significant
@@ -152,6 +164,9 @@ All notable changes to DynVision will be documented in this file.
   monitorable module raises in `register_hooks`, and `_init_loss` no longer
   catches it. Models trained in between carry an `activityloss` value in their
   name that had no effect; retrain them to compare with models trained before.
+  Delete their `trained*.ckpt` files first: training now resumes from the
+  latest checkpoint (see below), and a completed run resumes at `max_epochs`
+  and trains no further.
   `tests/losses/test_activity_loss_monitoring.py`.
 - **The setup shape probe no longer adds to the first batch's activity loss**:
   `DyRCNN._initialize_connections` runs a forward pass after the hooks are
