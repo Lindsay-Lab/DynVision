@@ -294,10 +294,14 @@ def _check_metric_inputs(df, response_col, category, metric):
 
 
 def _normalize_summed(values, norm_keys):
-    """Divide summed responses by their maximum within each normalization key."""
+    """Divide summed responses by their maximum within each normalization key.
+
+    An undefined (NaN) value stays NaN; a group without a positive maximum
+    becomes 0.
+    """
     values = pd.Series(values, dtype=float)
     maxima = values.groupby(norm_keys).transform("max")
-    return (values / maxima).where(maxima > 0, 0.0)
+    return (values / maxima).where(maxima > 0, 0.0).where(values.notna())
 
 
 def calculate_metrics(df, focus_layer, parameter, category, metric):

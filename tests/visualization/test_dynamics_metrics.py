@@ -170,6 +170,17 @@ def test_summed_response_left_empty_without_stimulus_labels(caplog):
     assert "needs label_valid or label_index" in caplog.text
 
 
+def test_summed_response_left_empty_without_a_prestimulus_sample(caplog):
+    """An undefined group stays empty after normalization, not 0."""
+    df = _duration_table(2.0, 0.3)
+    df["label_index"] = 3  # stimulus on from the first sample
+    result = pd_mod.calculate_metrics(
+        df, "V2", parameter="tstim", category="model", metric="summed_response"
+    )
+    assert result["V2_summed_response"].isna().all()
+    assert "undefined for 4 groups" in caplog.text
+
+
 def _interval_table(baseline: float) -> pd.DataFrame:
     """The three-peak response at dt=1 and dt=2, stimulus on after 2 ms."""
     frames = []
