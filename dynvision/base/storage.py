@@ -985,6 +985,16 @@ class StorageBuffer:
         """
         Store neural network layer responses.
 
+        With ``response_resolution="layer"``, the unit tensors are reduced to
+        their layer statistics first, in float32, and the statistics are kept in
+        float32 whatever ``precision`` says. A layer mean rounded to float16
+        keeps about three significant digits; after subtracting the
+        pre-stimulus level, the evoked response of a weakly driven sample was
+        then only a few float16 steps high, and ratios of its peaks became
+        ratios of small step counts. The statistics are ``[batch, time]``, so
+        float32 costs little. ``precision`` applies to the remaining tensors
+        (the classifier, and unit tensors in ``"unit"`` resolution).
+
         Args:
             response_dict: Dictionary of layer name to response tensor
             precision: Bit precision to store tensors (16 or 32)
@@ -992,10 +1002,22 @@ class StorageBuffer:
         Returns:
             bool: True if data was stored, False otherwise
         """
+        # Reduce before any cast, so the averages are computed in float32
+        layer_stat_keys = set()
+        if self.response_resolution == "layer":
+            response_dict = self._reduce_to_layer_stats(response_dict)
+            layer_stat_keys = {
+                key
+                for key in response_dict
+                if key.endswith(("_response_avg", "_response_std"))
+            }
+
         # Convert tensors to specified precision with immediate GPU cleanup
         processed_dict = {}
         for key, tensor in response_dict.items():
-            if precision == 16 and tensor.dtype != torch.float16:
+            if key in layer_stat_keys:
+                processed_dict[key] = tensor.to(dtype=torch.float32)
+            elif precision == 16 and tensor.dtype != torch.float16:
                 # Convert precision and immediately detach from original
                 converted = tensor.to(dtype=torch.float16)
                 processed_dict[key] = converted
@@ -1005,10 +1027,6 @@ class StorageBuffer:
                 processed_dict[key] = converted
             else:
                 processed_dict[key] = tensor
-
-        # Apply layer-wise reduction if configured
-        if self.response_resolution == "layer":
-            processed_dict = self._reduce_to_layer_stats(processed_dict)
 
         # Clear original response_dict references to allow GPU memory release
         # before CPU offload in append() - critical for preventing OOM
@@ -1399,10 +1417,15 @@ class StorageBufferMixin(LightningModule):
         if not self.early_test_stop:
             return False
 
-        # Skip for unlimited or non-fixed strategies
-        if max(
-            self.storage.responses.max_size, self.storage.records.max_size
-        ) <= 0 or self.storage.responses.strategy_name not in ["fixed"]:
+        # Both buffers must have a finite cap: an unlimited buffer is never
+        # full (len() >= -1 would read as full), and stopping on a filled
+        # response buffer while the records are unlimited would end the test
+        # run and leave its metrics describing a prefix of the test set.
+        if (
+            self.storage.responses.max_size <= 0
+            or self.storage.records.max_size <= 0
+            or self.storage.responses.strategy_name != "fixed"
+        ):
             return False
 
         # Check if buffer is filled

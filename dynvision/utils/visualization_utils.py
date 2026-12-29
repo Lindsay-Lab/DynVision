@@ -13,7 +13,7 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
@@ -21,8 +21,19 @@ import numpy as np
 import pandas as pd
 import torch
 
+# Module import, not names: dynvision.processing.time_base imports this
+# package, so its names are read at call time.
+from dynvision.processing import sample_selection, time_base
+
 from .data_utils import load_df
 from .string_utils import extract_param_from_string
+from .timing import (
+    format_ms,
+    is_legacy_step_key,
+    is_ms_name,
+    quantity_for,
+    step_end_ms,
+)
 
 
 def tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
@@ -39,23 +50,105 @@ def tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
 
 logger = logging.getLogger(__name__)
 
-# Parameters that need dt conversion from timesteps to milliseconds
-DT_CONVERT_PARAMS = ["tau", "trc", "tsk", "lossrt", "duration", "interval"]
+#: Parameters given in milliseconds that are not windowed quantities: the
+#: integration step, the time constant, the delays and the loss reaction time.
+#: The windowed quantities (``tstim``, ``tsim``, ...) are named in
+#: :data:`dynvision.utils.timing.TEMPORAL_QUANTITIES`.
+MS_PARAMETERS = frozenset({"dt", "tau", "tff", "trc", "tsk", "tfb", "lossrt"})
 
 
-def format_parameter_value(value, parameter, dt=None):
+def is_ms_parameter(parameter: str) -> bool:
+    """Return True when ``parameter`` holds a value in milliseconds."""
+    name = str(parameter).lower()
+    return name in MS_PARAMETERS or is_ms_name(name)
+
+
+def ms_parameter_key(df: pd.DataFrame, key: Optional[str]) -> Optional[str]:
+    """Return the millisecond column that carries a legacy step parameter.
+
+    Results tested with legacy step keys (``stim``, ``interval``) name their
+    parameter in steps, and ``ensure_time_base`` adds its millisecond column
+    (``tstim``, ``tinterval``) converted with each row's ``dt``. Plots group
+    and label by that column, so rows of different ``dt`` share one axis.
+
+    Args:
+        df: Result table after :func:`load_result_data`.
+        key: Parameter or category column name.
+
+    Returns:
+        The millisecond column when ``key`` is a legacy step key and the
+        column exists, else ``key`` unchanged.
+    """
+    if not key or not is_legacy_step_key(key):
+        return key
+    ms_key = quantity_for(key).key
+    return ms_key if ms_key in df.columns else key
+
+
+def load_result_data(
+    paths, *, t_idle: Optional[float] = None, read: Callable = pd.read_csv
+) -> pd.DataFrame:
+    """Read result tables and give each its time base before concatenating.
+
+    Every plot reads time from the data: each table gets ``dt``, ``time_ms``
+    and the millisecond columns of its step parameters from
+    :func:`dynvision.processing.time_base.ensure_time_base`, using its own
+    path to find ``dt`` when the table does not carry it. Tables of different
+    ``dt`` thereby share one millisecond axis.
+
+    Args:
+        paths: A path or a sequence of paths to result CSV files.
+        t_idle: Idle period in ms, for tables that do not record it.
+        read: Reader for one path.
+
+    Returns:
+        The concatenated table.
+
+    Raises:
+        ValueError: If the ``dt`` of a table cannot be determined.
+    """
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
+    frames = []
+    for path in paths:
+        logger.info("Loading %s", path)
+        frames.append(time_base.ensure_time_base(read(path), path, t_idle=t_idle))
+    if not frames:
+        raise ValueError("No result files given.")
+    combined = pd.concat(frames, ignore_index=True)
+    # A plot compares these runs: they should rest on the same samples
+    sample_selection.warn_on_sample_mismatch(combined, context="plotting")
+    return combined
+
+
+def require_time_ms(df: pd.DataFrame) -> None:
+    """Raise unless ``df`` carries the ``time_ms`` column plots draw on."""
+    if time_base.TIME_MS not in df.columns:
+        raise KeyError(
+            f"The result table has no '{time_base.TIME_MS}' column. Load it with "
+            f"load_result_data() or dynvision.processing.time_base.ensure_time_base()."
+        )
+
+
+def format_parameter_value(value, parameter):
     """Format parameter values with appropriate units.
+
+    Millisecond parameters (:func:`is_ms_parameter`) get the unit ``ms``. A
+    value is never converted with a ``dt``: a step-valued parameter is plotted
+    by its millisecond column instead (:func:`ms_parameter_key`).
 
     Args:
         value: Parameter value to format
         parameter: Parameter name
-        dt: Optional temporal resolution for converting timesteps to ms
 
     Returns:
         Formatted string with value and unit
     """
-    if dt is not None and parameter.lower() in DT_CONVERT_PARAMS:
-        return f"{int(float(value) * dt)} ms"
+    if is_ms_parameter(parameter):
+        try:
+            return f"{format_ms(float(value))} ms"
+        except (TypeError, ValueError):
+            return f"{value} ms"
     elif str(value).lower() in ["true", "false"]:
         return str(value).capitalize()
     elif parameter.lower() in ["contrast", "noiselevel"]:
@@ -240,13 +333,17 @@ def resolve_measure_columns(
 def layer_response_avg(response: torch.Tensor) -> torch.Tensor:
     """Calculate mean response of layer activations.
 
+    Accumulates and returns float32 whatever the input precision: a mean
+    over thousands of float16 units carries more precision than float16
+    holds.
+
     Args:
         response: Layer response tensor
 
     Returns:
         Mean absolute response tensor of shape [batch_size, n_timesteps]
     """
-    return response.abs().mean(dim=list(range(2, response.dim())))
+    return response.abs().mean(dim=list(range(2, response.dim())), dtype=torch.float32)
 
 
 def layer_response_std(response: torch.Tensor) -> torch.Tensor:
@@ -258,7 +355,7 @@ def layer_response_std(response: torch.Tensor) -> torch.Tensor:
     Returns:
         Standard deviation of absolute response tensor of shape [batch_size, n_timesteps]
     """
-    return response.abs().std(dim=list(range(2, response.dim())))
+    return response.abs().float().std(dim=list(range(2, response.dim())))
 
 
 def time_averaged_response(mean_response: torch.Tensor) -> torch.Tensor:
@@ -361,6 +458,105 @@ def normalized_temporal_summation(
     return metrics_map
 
 
+#: Minimum separation of the two peaks that ``peak_ratio`` compares in the
+#: dynamics metrics. It was 5 samples, i.e. 10 ms at dt=2 but 5 ms at dt=1;
+#: 10 ms keeps every dt=2 result.
+PEAK_RATIO_MIN_SEPARATION_MS = 10.0
+
+
+def stimulus_on_by_time(rows: pd.DataFrame, time_col: str) -> Optional[pd.Series]:
+    """Whether the stimulus is on at each value of ``time_col`` in ``rows``.
+
+    Reads ``label_valid`` when present, else ``label_index >= 0`` (test
+    loaders label exactly the stimulus samples). A time counts as on when any
+    row at that time is on.
+
+    Returns:
+        Boolean series indexed by the sorted values of ``time_col``, or None if
+        ``rows`` has neither column.
+    """
+    if "label_valid" in rows.columns:
+        on = rows["label_valid"].astype(bool)
+    elif "label_index" in rows.columns:
+        on = rows["label_index"] >= 0
+    else:
+        return None
+    return on.groupby(rows[time_col]).max().sort_index()
+
+
+def subtract_prestimulus_level(
+    response: Union[Sequence[float], np.ndarray],
+    stimulus_on: Sequence[bool],
+) -> np.ndarray:
+    """Return the response minus its mean over the samples before stimulus onset.
+
+    The model's spontaneous activity is a constant offset under every evoked
+    response. Left in, it compresses ratios of peaks toward 1 and sums of
+    responses toward the longest stimulus. Groen et al. (2022) express
+    broadband power as change from the pre-stimulus baseline, so model metrics
+    compare with their data only after this subtraction.
+
+    Args:
+        response: Response samples along the last axis, ``[..., time]``.
+        stimulus_on: Whether the stimulus is on at each time sample.
+
+    Raises:
+        ValueError: If the stimulus is never on, or on from the first sample,
+            so no pre-stimulus level exists.
+    """
+    response = np.asarray(response, dtype=float)
+    stimulus_on = np.asarray(stimulus_on, dtype=bool)
+    if stimulus_on.shape != response.shape[-1:]:
+        raise ValueError(
+            f"stimulus_on must have one entry per time sample "
+            f"({response.shape[-1]}); got shape {stimulus_on.shape}"
+        )
+    if not stimulus_on.any():
+        raise ValueError("the stimulus is never on: no onset to define a baseline")
+    onset = int(np.argmax(stimulus_on))
+    if onset == 0:
+        raise ValueError(
+            "the stimulus is on from the first sample: no pre-stimulus samples "
+            "to define a baseline"
+        )
+    return response - response[..., :onset].mean(axis=-1, keepdims=True)
+
+
+def summed_evoked_response(
+    times: Sequence[float],
+    response: Sequence[float],
+    stimulus_on: Sequence[bool],
+) -> float:
+    """Time integral of the response above its pre-stimulus level.
+
+    The pre-stimulus level is the mean response over the samples before the
+    first stimulus sample (:func:`subtract_prestimulus_level`). A raw sum also
+    integrates the spontaneous activity over the whole trial, a constant that
+    compresses every duration toward the longest one and so mimics sublinear
+    summation. Values below the pre-stimulus level count negatively.
+
+    The integral uses the sample times (trapezoidal rule), so it is in
+    response x time units and comparable across time steps.
+
+    Args:
+        times: Sample times in ascending order, e.g. ``time_ms``.
+        response: Response at each sample.
+        stimulus_on: Whether the stimulus is on at each sample.
+
+    Returns:
+        The integral of ``response`` minus its pre-stimulus level.
+
+    Raises:
+        ValueError: If the stimulus is never on, or on from the first sample,
+            so no pre-stimulus level exists.
+    """
+    times = np.asarray(times, dtype=float)
+    evoked = subtract_prestimulus_level(response, stimulus_on)
+    # np.trapz: numpy 1.x; np.trapezoid replaces it from numpy 2.0
+    trapezoid = getattr(np, "trapezoid", None) or np.trapz
+    return float(trapezoid(evoked, x=times))
+
+
 def peak_time(mean_response: torch.Tensor) -> torch.Tensor:
     """Calculate peak time for each sample.
 
@@ -386,15 +582,23 @@ def peak_height(mean_response: torch.Tensor) -> torch.Tensor:
     return max_values
 
 
-def peak_ratio(mean_response: torch.Tensor, min_delay: int = 5) -> torch.Tensor:
+def peak_ratio(
+    mean_response: torch.Tensor,
+    min_delay: float = 5,
+    times: Optional[Sequence[float]] = None,
+) -> torch.Tensor:
     """Calculate ratio between the two strongest positive peaks.
 
     Args:
         mean_response: Tensor of shape ``[batch, timesteps]`` containing temporal
             responses (already averaged across spatial/channel dimensions).
-        min_delay: Minimum separation in index space between peaks. If no pair of
-            peaks satisfies this separation, the next-best peak is used so long as
-            it remains positive.
+        min_delay: Minimum separation between peaks, in the unit of ``times``
+            when given (e.g. ms), else in samples. A separation in samples
+            means a different duration at every ``dt``, so pass ``times`` for
+            results of different time steps. If no pair of peaks satisfies
+            this separation, the next-best peak is used so long as it remains
+            positive.
+        times: Time of each sample, shape ``[timesteps]``, shared by the batch.
 
     Returns:
         Tensor of peak ratios (later_peak / earlier_peak) for each sample. If
@@ -406,7 +610,16 @@ def peak_ratio(mean_response: torch.Tensor, min_delay: int = 5) -> torch.Tensor:
             f"mean_response must be 2D (batch, timesteps); got shape {mean_response.shape}"
         )
 
-    min_delay = max(int(min_delay), 1)
+    if times is None:
+        min_delay = max(int(min_delay), 1)
+        positions = np.arange(mean_response.shape[1], dtype=float)
+    else:
+        positions = np.asarray(times, dtype=float)
+        if positions.shape != (mean_response.shape[1],):
+            raise ValueError(
+                f"times must have one entry per sample ({mean_response.shape[1]}); "
+                f"got shape {positions.shape}"
+            )
     batch_size, _ = mean_response.shape
     ratios = torch.zeros(
         batch_size, dtype=mean_response.dtype, device=mean_response.device
@@ -447,7 +660,7 @@ def peak_ratio(mean_response: torch.Tensor, min_delay: int = 5) -> torch.Tensor:
 
         second_idx = None
         for candidate in peak_indices[1:]:
-            if abs(candidate - first_idx) >= min_delay:
+            if abs(positions[candidate] - positions[first_idx]) >= min_delay:
                 second_idx = candidate
                 break
         if second_idx is None:
@@ -667,7 +880,7 @@ def order_layers(layer_names: List[str], config: Dict) -> List[str]:
 def calculate_label_indicator(
     df: pd.DataFrame, category: str, y_range: tuple, step_height: float = 0.25
 ) -> pd.DataFrame:
-    """Calculate label indicator (step function) at each time step.
+    """Calculate label indicator (step function) at each recorded time.
 
     Args:
         df: DataFrame containing classifier responses
@@ -675,18 +888,21 @@ def calculate_label_indicator(
         y_range: Tuple of (y_min, y_max) for the current subplot
 
     Returns:
-        DataFrame with times_index and label_indicator (relative to subplot height)
+        DataFrame with the time column and label_indicator (relative to subplot
+        height). The time column is ``time_ms`` when ``df`` has it, else
+        ``times_index``.
     """
     y_min, y_max = y_range
+    time_col = time_base.TIME_MS if time_base.TIME_MS in df.columns else "times_index"
 
     if "label_valid" in df.columns:
         indicator_source = (
-            df.groupby("times_index", observed=True)["label_valid"].max().reset_index()
+            df.groupby(time_col, observed=True)["label_valid"].max().reset_index()
         )
         indicator_source["label_indicator"] = indicator_source["label_valid"].apply(
             lambda flag: y_min + ((y_max - y_min) * step_height) if flag else y_min
         )
-        return indicator_source[["times_index", "label_indicator"]]
+        return indicator_source[[time_col, "label_indicator"]]
 
     # Fallback for legacy datasets that still require label_index logic
     # Get first model's data to determine label validity at each time step
@@ -705,18 +921,116 @@ def calculate_label_indicator(
         raise ValueError("step_height must be positive")
 
     indicator_data = []
-    for time_step in sorted(model_data.times_index.unique()):
-        time_data = model_data[model_data.times_index == time_step]
+    for time_step in sorted(model_data[time_col].unique()):
+        time_data = model_data[model_data[time_col] == time_step]
 
         # Check if any labels are valid (>= 0) at this time step
         valid_labels = (time_data.label_index >= 0).any()
         indicator_value = y_min + step_height if valid_labels else y_min
 
         indicator_data.append(
-            {"times_index": time_step, "label_indicator": indicator_value}
+            {time_col: time_step, "label_indicator": indicator_value}
         )
 
     return pd.DataFrame(indicator_data)
+
+
+def _on_intervals(indicator: pd.DataFrame, dt: float, y_min: float) -> tuple:
+    """Merged (start, end] intervals in ms during which the indicator is on."""
+    intervals = []
+    for t, value in zip(indicator[time_base.TIME_MS], indicator["label_indicator"]):
+        if value <= y_min:
+            continue
+        start, end = round(t - dt, 9), round(t, 9)
+        if intervals and intervals[-1][1] == start:
+            intervals[-1] = (intervals[-1][0], end)
+        else:
+            intervals.append((start, end))
+    return tuple(intervals)
+
+
+def stimulus_indicators(
+    df: pd.DataFrame,
+    hue_key: Optional[str],
+    y_range: tuple,
+    step_height: float = 0.25,
+    category: Optional[str] = None,
+) -> List[Tuple[Optional[str], pd.DataFrame]]:
+    """Stimulus step functions for one axis, one per distinct protocol.
+
+    Step k is recorded at ``time_ms = (k + 1) * dt`` and covers
+    ``(time_ms - dt, time_ms]``. Each hue's indicator gets a leading point at
+    t = 0, so ``drawstyle="steps-pre"`` draws every step over the interval it
+    integrates. Hues of different ``dt`` have different time grids: pooling
+    them into one indicator drew a comb. Hues whose stimuli cover the same ms
+    intervals share one indicator (returned with hue ``None``, on the finest
+    grid); otherwise each hue gets its own.
+
+    ``category`` is the column whose first value selects the rows of legacy
+    data without ``label_valid`` when ``hue_key`` is not a column (e.g. layer
+    hues); it defaults to ``hue_key``.
+
+    Returns:
+        List of ``(hue_value_or_None, indicator_df)`` with columns ``time_ms``
+        and ``label_indicator``.
+    """
+    require_time_ms(df)
+    y_min = y_range[0]
+
+    def _indicator(rows: pd.DataFrame, key: Optional[str]) -> pd.DataFrame:
+        indicator = calculate_label_indicator(rows, key, y_range, step_height)
+        indicator = indicator.sort_values(time_base.TIME_MS)
+        first = indicator.iloc[[0]].assign(**{time_base.TIME_MS: 0.0})
+        return pd.concat([first, indicator], ignore_index=True)
+
+    if not hue_key or hue_key not in df.columns:
+        return [(None, _indicator(df, category or hue_key))]
+
+    per_hue = []
+    for hue_value, group in df.groupby(hue_key, observed=True, sort=False):
+        if "dt" in group.columns:
+            dt = float(group["dt"].min())
+        else:  # the grid spacing; ensure_time_base always writes dt
+            dt = float(
+                np.diff(np.unique(group[time_base.TIME_MS])).min(initial=np.inf)
+            )
+        indicator = _indicator(group, hue_key)
+        intervals = _on_intervals(indicator.iloc[1:], dt, y_min)
+        # Hue values are keyed as the plots standardize them (see colors)
+        label = str(hue_value).strip()
+        label = label.lower() if label.lower() in ("true", "false") else label
+        per_hue.append((label, dt, indicator, intervals))
+
+    if len({intervals for *_, intervals in per_hue}) == 1:
+        finest = min(per_hue, key=lambda item: item[1])
+        return [(None, finest[2])]
+    return [(hue_value, indicator) for hue_value, _, indicator, _ in per_hue]
+
+
+def draw_stimulus_indicators(
+    ax: plt.Axes,
+    df: pd.DataFrame,
+    hue_key: Optional[str],
+    y_range: tuple,
+    step_height: float,
+    colors: Optional[Dict[str, Any]] = None,
+    linewidth: float = 1.0,
+    alpha: float = 1.0,
+    category: Optional[str] = None,
+) -> None:
+    """Draw :func:`stimulus_indicators` on ``ax``: a shared protocol in gray,
+    differing protocols in their hue's color."""
+    colors = colors or {}
+    indicators = stimulus_indicators(df, hue_key, y_range, step_height, category)
+    for hue_value, indicator in indicators:
+        ax.plot(
+            indicator[time_base.TIME_MS],
+            indicator["label_indicator"],
+            color="dimgray" if hue_value is None else colors.get(hue_value, "dimgray"),
+            linewidth=linewidth,
+            drawstyle="steps-pre",
+            alpha=alpha,
+        )
 
 
 def get_category_plotting_settings(
@@ -782,6 +1096,15 @@ def load_responses(
 ) -> Tuple[pd.DataFrame, List[str]]:
     """Load and process model responses.
 
+    Every measure is taken from one trace per sample: the layer-resolution
+    response as stored, or the mean absolute response over units. Times follow
+    the engine's convention, ``time_ms = (k + 1) * dt`` for recorded step
+    ``k``, with ``dt`` read from the response file's path (the model
+    identifier). ``peak_time`` is in ms. ``peak_ratio`` compares the peaks of
+    the response above its pre-stimulus level, at least
+    ``PEAK_RATIO_MIN_SEPARATION_MS`` apart; the stimulus samples come from the
+    CSV's ``times_index`` with ``label_valid`` or ``label_index``.
+
     Args:
         pt_files: List of PyTorch response files
         csv_files: List of CSV label files
@@ -791,10 +1114,21 @@ def load_responses(
 
     Returns:
         Tuple of (DataFrame with responses, list of layer names)
+
+    Raises:
+        ValueError: If a response file's path names no ``dt``, or
+            ``peak_ratio`` is requested and the CSV does not give the stimulus
+            samples.
     """
     dfs = []
 
     for pt_file, csv_file in zip(pt_files, csv_files):
+        dt = time_base.dt_from_path(pt_file)
+        if dt is None:
+            raise ValueError(
+                f"No 'dt=' key in {pt_file}: its steps cannot be placed in time"
+            )
+
         arg_value = extract_param_from_string(
             pt_file.name, key=data_arg_key, value_type=float
         )
@@ -816,6 +1150,11 @@ def load_responses(
         df[data_arg_key] = arg_value
         df[category] = cat_value
         n_classes = len(df.class_index.unique())
+        stimulus_on = (
+            stimulus_on_by_time(df, "times_index")
+            if "times_index" in df.columns
+            else None
+        )
 
         # Remove 'class_index' and 'response' columns if present
         for col in ["class_index", "response"]:
@@ -842,41 +1181,69 @@ def load_responses(
 
         layer_names = list(responses.keys())
         n_samples, n_timesteps, *_ = responses[layer_names[0]].shape
+        times = step_end_ms(np.arange(n_timesteps), dt)
+
+        if "peak_ratio" in measures:
+            if stimulus_on is None:
+                raise ValueError(
+                    f"peak_ratio needs times_index with label_valid or "
+                    f"label_index in {csv_file} to find the stimulus onset"
+                )
+            stimulus_on_steps = stimulus_on.reindex(range(n_timesteps))
+            if stimulus_on_steps.isna().any():
+                raise ValueError(
+                    f"{csv_file} lacks stimulus labels for some of the "
+                    f"{n_timesteps} recorded steps of {pt_file}"
+                )
+            stimulus_on_steps = stimulus_on_steps.astype(bool).values
 
         for layer in layer_names:
             try:
+                response = responses[layer]
+                # One trace per sample: layer-resolution responses are stored
+                # as [batch, time]; unit-resolution ones are averaged over units
+                trace = (
+                    response if response.dim() == 2 else layer_response_avg(response)
+                )
+
                 if "response_avg" in measures:
-                    response_avg_tensor = (
-                        layer_response_avg(responses[layer])
-                        .flatten()
-                        .repeat_interleave(n_classes)
-                    )
+                    response_avg_tensor = trace.flatten().repeat_interleave(n_classes)
                     df[f"{layer}_response_avg"] = tensor_to_numpy(response_avg_tensor)
 
                 if "response_std" in measures:
+                    if response.dim() == 2:
+                        raise ValueError(
+                            "response_std needs unit-resolution responses; "
+                            f"{pt_file} stores one value per sample and step"
+                        )
                     response_std_tensor = (
-                        layer_response_std(responses[layer])
+                        layer_response_std(response)
                         .flatten()
                         .repeat_interleave(n_classes)
                     )
                     df[f"{layer}_response_std"] = tensor_to_numpy(response_std_tensor)
 
                 if "peak_time" in measures:
-                    peak_time_tensor = peak_time(responses[layer]).repeat_interleave(
-                        n_classes * n_timesteps
+                    peak_index = tensor_to_numpy(peak_time(trace)).astype(int)
+                    df[f"{layer}_peak_time"] = np.repeat(
+                        step_end_ms(peak_index, dt), n_classes * n_timesteps
                     )
-                    df[f"{layer}_peak_time"] = tensor_to_numpy(peak_time_tensor)
 
                 if "peak_height" in measures:
-                    peak_height_tensor = peak_height(
-                        responses[layer]
-                    ).repeat_interleave(n_classes * n_timesteps)
+                    peak_height_tensor = peak_height(trace).repeat_interleave(
+                        n_classes * n_timesteps
+                    )
                     df[f"{layer}_peak_height"] = tensor_to_numpy(peak_height_tensor)
 
                 if "peak_ratio" in measures:
-                    peak_ratio_tensor = peak_ratio(responses[layer]).repeat_interleave(
-                        n_classes * n_timesteps
+                    evoked = subtract_prestimulus_level(
+                        tensor_to_numpy(trace), stimulus_on_steps
                     )
+                    peak_ratio_tensor = peak_ratio(
+                        torch.from_numpy(evoked),
+                        min_delay=PEAK_RATIO_MIN_SEPARATION_MS,
+                        times=times,
+                    ).repeat_interleave(n_classes * n_timesteps)
                     df[f"{layer}_peak_ratio"] = tensor_to_numpy(peak_ratio_tensor)
             except Exception as e:
                 logger.error(

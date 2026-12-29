@@ -1,12 +1,19 @@
+import logging
+from typing import Dict, Optional, Union, Tuple
+
 import torch
 import torch.nn as nn
-from typing import Dict, Optional, Union, Tuple
+
 from .base_loss import BaseLoss
+
+logger = logging.getLogger(__name__)
 
 ACTIVITY_MONITOR_ATTR = "_activity_monitor"
 """Attribute name used to mark modules for activity loss monitoring.
 
 Set this attribute on any nn.Module to include it in the ActivityLoss computation.
+Marking any module switches off the default selection
+(:data:`DEFAULT_MONITORED_TYPES`): only marked modules are then monitored.
 The value controls how activity is measured:
 
 - ``"absolute"``: L-p norm of activations, normalized by number of units.
@@ -31,6 +38,16 @@ Examples::
     model.layer0._activity_monitor = "signed"
 """
 
+DEFAULT_MONITORED_TYPES: Tuple[type, ...] = (nn.Conv2d, nn.Linear, nn.ConvTranspose2d)
+"""Module types monitored, in ``"absolute"`` mode, when no module is marked.
+
+This is the selection the loss used before the marker existed (commit
+``92f724e``), so every model trained before then was regularized on exactly
+these outputs. Without this default a model with no marked module, such as
+DyRCNN, registered no hook and trained with an activity loss of zero whatever
+its weight.
+"""
+
 
 class ActivityLoss(BaseLoss):
     """Activity loss that measures neural activity during the forward pass using hooks.
@@ -46,7 +63,11 @@ class ActivityLoss(BaseLoss):
     by the number of timesteps when compute_loss() is called.
 
     Modules are opted in by setting the ``_activity_monitor`` attribute (see
-    :data:`ACTIVITY_MONITOR_ATTR`). Two modes are supported:
+    :data:`ACTIVITY_MONITOR_ATTR`). When no module is marked, every module of a
+    type in :data:`DEFAULT_MONITORED_TYPES` is monitored in ``"absolute"``
+    mode, the selection used before the marker existed. A model that offers no
+    monitorable module raises in :meth:`register_hooks`: the loss would
+    otherwise be zero whatever its weight. Two modes are supported:
 
     - ``"absolute"``: L-p norm, normalized by number of units. Measures total
       firing rate. Apply to post-nonlinearity activations.
@@ -76,34 +97,61 @@ class ActivityLoss(BaseLoss):
         self._model_ref = None  # reference to model for checking idle period
 
     def register_hooks(self, model: nn.Module) -> None:
-        """Register forward hooks on marked modules to capture activity statistics."""
+        """Register forward hooks that capture activity statistics.
+
+        Marked modules (:data:`ACTIVITY_MONITOR_ATTR`) are monitored in their
+        mode. If none is marked, modules of :data:`DEFAULT_MONITORED_TYPES` are
+        monitored in ``"absolute"`` mode.
+
+        Raises:
+            RuntimeError: If ``model`` has neither a marked module nor a module
+                of a default type, so the loss could only ever be zero.
+        """
         self.remove_hooks()
         self._model_ref = model
 
-        for name, module in model.named_modules():
-            mode = getattr(module, ACTIVITY_MONITOR_ATTR, None)
-            if mode is not None:
-                hook = module.register_forward_hook(
-                    lambda module, input, output, name=name, mode=mode: (
-                        self._accumulate_activity(name, output, mode)
-                    )
+        monitored = [
+            (name, module, getattr(module, ACTIVITY_MONITOR_ATTR))
+            for name, module in model.named_modules()
+            if getattr(module, ACTIVITY_MONITOR_ATTR, None) is not None
+        ]
+        selection = "marked"
+        if not monitored:
+            monitored = [
+                (name, module, "absolute")
+                for name, module in model.named_modules()
+                if self._should_monitor_module(module)
+            ]
+            selection = "default types " + ", ".join(
+                t.__name__ for t in DEFAULT_MONITORED_TYPES
+            )
+
+        if not monitored:
+            raise RuntimeError(
+                f"ActivityLoss found no module to monitor in "
+                f"{type(model).__name__}: none is marked with "
+                f"'{ACTIVITY_MONITOR_ATTR}' and none is of a default type "
+                f"({', '.join(t.__name__ for t in DEFAULT_MONITORED_TYPES)}). "
+                "The loss would be zero whatever its weight; mark the modules "
+                "to regularize or set the activity loss weight to 0."
+            )
+
+        for name, module, mode in monitored:
+            hook = module.register_forward_hook(
+                lambda module, input, output, name=name, mode=mode: (
+                    self._accumulate_activity(name, output, mode)
                 )
-                self.hooks.append(hook)
+            )
+            self.hooks.append(hook)
+
+        logger.info(
+            f"ActivityLoss monitors {len(monitored)} modules of "
+            f"{type(model).__name__} ({selection})"
+        )
 
     def _should_monitor_module(self, module: nn.Module) -> bool:
-        """Return True if the module is marked for activity monitoring."""
-        # return getattr(
-        #     module, ACTIVITY_MONITOR_ATTR, None
-        # ) is not None or self._is_nonlinearity(module)
-        return isinstance(
-            module,
-            (
-                nn.Conv1d,
-                nn.Conv2d,
-                nn.Conv3d,
-                nn.Linear,
-            ),
-        )
+        """Return True if ``module`` is monitored when no module is marked."""
+        return isinstance(module, DEFAULT_MONITORED_TYPES)
 
     def _is_nonlinearity(self, module: nn.Module) -> bool:
         """Return True if the module is a nonlinearity (activation function)."""
@@ -133,7 +181,7 @@ class ActivityLoss(BaseLoss):
     ) -> None:
         """Accumulate activity for a module across timesteps during forward pass.
 
-        Called via hooks once per marked module per timestep. Activity is accumulated
+        Called via hooks once per monitored module per timestep. Activity is accumulated
         across all timesteps; normalization happens in compute_loss().
 
         Args:
@@ -231,11 +279,19 @@ class ActivityLoss(BaseLoss):
             dtype = self._last_dtype if self._last_dtype is not None else torch.float32
             loss = torch.zeros(1, device=device, dtype=dtype)
 
-        # Clear accumulators for next batch
-        self.batch_activity = {}
-        self._hook_call_count = {}
+        self.reset_accumulators()
 
         return loss
+
+    def reset_accumulators(self) -> None:
+        """Discard the activity accumulated since the last loss computation.
+
+        ``TemporalBase.forward`` calls this at the start of every forward pass,
+        so a pass whose loss is never computed (e.g. the shape-inference pass
+        in ``DyRCNN.setup``) cannot add its activity to the next batch's loss.
+        """
+        self.batch_activity = {}
+        self._hook_call_count = {}
 
     def remove_hooks(self) -> None:
         """Clean up registered hooks."""

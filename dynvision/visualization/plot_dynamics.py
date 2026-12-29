@@ -10,8 +10,11 @@ This script creates a 4-panel visualization of neural network layer responses:
 Example:
     ```bash
     python plot_dynamics.py --data responses.csv --output dynamics_plot.png --parameter tau \
-        --category interval --focus-layer V1 --dt 1.0
+        --category tinterval --focus-layer V1
     ```
+
+Time comes from the data: every file gets ``dt`` and ``time_ms`` from
+``ensure_time_base``, and ``t = 0`` is the end of the idle period.
 """
 
 import argparse
@@ -32,9 +35,17 @@ from dynvision.utils.visualization_utils import (  # noqa: F401
     peak_ratio,
     peak_time,
     peak_height,
+    stimulus_on_by_time,
+    subtract_prestimulus_level,
+    summed_evoked_response,
+    PEAK_RATIO_MIN_SEPARATION_MS,
     format_parameter_value,
-    DT_CONVERT_PARAMS,
+    is_ms_parameter,
+    load_result_data,
+    ms_parameter_key,
+    require_time_ms,
 )
+from dynvision.processing.time_base import TIME_MS
 
 # Import functions from plot_responses.py
 from dynvision.visualization.plot_responses import (  # noqa: F401
@@ -44,6 +55,7 @@ from dynvision.visualization.plot_responses import (  # noqa: F401
     _get_colors_for_dimension,
     _filter_data_for_column,
     _add_layer_circle,
+    shared_middle_value,
     FORMATTING as RESPONSES_FORMATTING,
     LAYOUT as RESPONSES_LAYOUT,
 )
@@ -57,6 +69,10 @@ if not logger.handlers:
     formatter = logging.Formatter("%(levelname)s:%(name)s:%(message)s")
     handler.setFormatter(formatter)
     logger.addHandler(handler)
+
+#: Metrics that need the stimulus onset
+ONSET_METRICS = ("peak_ratio", "summed_response", "peak_time")
+
 
 # Layout parameters for the 4-panel figure
 DYNAMICS_LAYOUT = {
@@ -117,7 +133,7 @@ def determine_experiment_info(experiment, config=None):
             "label": param_name,
             "full_label": f"{experiment_name} ({param_name})",
             "metric": "peak_time",
-            "y_label": "Peak Time",
+            "y_label": "Time to Peak (ms)",
         }
     elif "interval" in experiment.lower():
         param_name = naming.get("interval", "Interval")
@@ -193,170 +209,317 @@ def add_panel_labels(fig):
     )
 
 
-def calculate_metrics(df, focus_layer, parameter, category, metric, dt=None):
-    """Calculate metrics for summary plot.
+def _trace_metrics(times, traces, stimulus_on, dt, metric):
+    """Metric of each row of ``traces`` (``[n, time]``) on the grid ``times``.
 
-    Each metric is calculated independently for each (category, sample_index, seed)
-    combination across all parameter values, producing one metric value per parameter value.
+    Returns an array of n values; summed_response is not yet normalized.
 
-    If sample_index is not available, first_label_index is used as a fallback.
-    If seed column exists, metrics are calculated separately for each seed.
-
-    For 'summed_response', normalization (divide by max) and baseline subtraction
-    (subtract min) are applied after calculation to each group independently.
+    Raises:
+        ValueError: If an onset metric has no pre-stimulus sample.
     """
+    traces = np.atleast_2d(np.asarray(traces, dtype=float))
+    if metric in ("peak_ratio", "summed_response"):
+        evoked = subtract_prestimulus_level(traces, stimulus_on)
+    if metric == "peak_ratio":
+        return (
+            peak_ratio(
+                torch.from_numpy(evoked.astype(np.float32)),
+                min_delay=PEAK_RATIO_MIN_SEPARATION_MS,
+                times=times,
+            )
+            .numpy()
+            .astype(float)
+        )
+    if metric == "peak_time":
+        # The argmax needs no baseline, only the onset
+        stimulus_on = np.asarray(stimulus_on, dtype=bool)
+        if not stimulus_on.any():
+            raise ValueError("the stimulus is never on: no onset")
+        onset_ms = times[int(np.argmax(stimulus_on))] - dt
+        return times[np.argmax(traces, axis=1)] - onset_ms
+    if metric == "summed_response":
+        return np.array(
+            [summed_evoked_response(times, row, stimulus_on) for row in traces]
+        )
+    if metric == "peak_height":
+        return traces.max(axis=1)
+    raise ValueError(f"Unknown metric '{metric}'")
+
+
+def _metric_groups(df, response_col, parameter, category, metric):
+    """Yield ``(key, rows, times, sample_traces, stimulus_on, dt)`` per group.
+
+    A group is one (category, seed, parameter value); ``sample_traces`` is
+    ``[n_samples, time]``, one row per sample (or per first label without
+    ``sample_index``).
+    """
+    has_seed = "seed" in df.columns
+    entity = "sample_index" if "sample_index" in df.columns else "first_label_index"
+    group_cols = [category] + (["seed"] if has_seed else []) + [parameter]
+    for key, group in df.groupby(group_cols, sort=False):
+        traces = group.pivot_table(
+            index=entity, columns=TIME_MS, values=response_col, aggfunc="mean"
+        ).sort_index(axis=1)
+        if traces.empty or np.isnan(traces.values).all():
+            continue
+        times = traces.columns.values.astype(float)
+        stimulus_on = None
+        if metric in ONSET_METRICS:
+            stimulus_on = (
+                stimulus_on_by_time(group, TIME_MS).reindex(traces.columns).values
+            )
+        dt = float(pd.to_numeric(group["dt"]).iloc[0]) if "dt" in group else None
+        yield key, group, times, traces.values, stimulus_on, dt
+
+
+def _check_metric_inputs(df, response_col, category, metric):
+    """Return False, with a warning, when the metric cannot be computed."""
+    if response_col not in df.columns:
+        logger.warning(f"No column {response_col}; {metric} is left empty")
+        return False
+    if metric in ONSET_METRICS and not (
+        {"label_valid", "label_index"} & set(df.columns)
+    ):
+        logger.warning(
+            f"{metric} needs label_valid or label_index to find the "
+            "stimulus onset; the metric is left empty"
+        )
+        return False
+    if "seed" not in df.columns:
+        logger.warning(
+            f"No seed column: {metric} is computed once per {category} value "
+            "from all its rows, and has no error bars"
+        )
+    return True
+
+
+def _normalize_summed(values, norm_keys):
+    """Divide summed responses by their maximum within each normalization key.
+
+    An undefined (NaN) value stays NaN; a group without a positive maximum
+    becomes 0.
+    """
+    values = pd.Series(values, dtype=float)
+    maxima = values.groupby(norm_keys).transform("max")
+    return (values / maxima).where(maxima > 0, 0.0).where(values.notna())
+
+
+def calculate_metrics(df, focus_layer, parameter, category, metric):
+    """Calculate one metric value per (category, seed, parameter value).
+
+    The seed is the unit of analysis: for each category value, seed and
+    parameter value, the response is averaged over all samples at each
+    ``time_ms``, and the metric is taken from that mean trace. Error bars over
+    the returned values are therefore across seeds, the independent
+    replicates. Metrics used to be computed per sample and plotted from rows
+    that repeated each sample's value at every timestep, which shrank the
+    standard error by sqrt(n_timesteps); per-sample peak ratios also divided by
+    near-zero first peaks of weakly driven samples. The spread across samples
+    is reported by :func:`metric_summary`.
+
+    Without a ``seed`` column, all rows of a category value form one group.
+
+    'peak_ratio', 'summed_response' and 'peak_time' need the stimulus samples,
+    from ``label_valid`` or ``label_index``; without them, or without a
+    pre-stimulus sample, the metric is left empty with a warning.
+
+    - 'peak_ratio': ratio of the two strongest peaks of the response above its
+      pre-stimulus level (:func:`subtract_prestimulus_level`), at least
+      ``PEAK_RATIO_MIN_SEPARATION_MS`` apart in ``time_ms``.
+    - 'summed_response': integral of the evoked response over ``time_ms``
+      (:func:`summed_evoked_response`), divided by the maximum over parameter
+      values of the same category value and seed.
+    - 'peak_time': time of the peak after stimulus onset, in ms. The onset is
+      the start of the first stimulus step, ``time_ms - dt`` of that step;
+      Groen et al. (2022) measure time-to-peak from onset as well.
+    - 'peak_height': maximum of the mean trace.
+
+    Returns:
+        ``df`` with the column ``{focus_layer}_{metric}``, holding each
+        group's value in every row of the group. Use :func:`metric_table` to
+        plot one row per group.
+    """
+    require_time_ms(df)
     df = df.copy()
     metric_col = f"{focus_layer}_{metric}"
-
     if metric_col in df.columns:
         return df
-
     df[metric_col] = np.nan
-
-    # Log dataset statistics
     response_col = f"{focus_layer}_response_avg"
-    n_samples = df["sample_index"].nunique() if "sample_index" in df.columns else 1
-    n_times = df["times_index"].nunique()
-    n_categories = df[category].nunique()
-    n_params = df[parameter].nunique()
-    n_seeds = df["seed"].nunique() if "seed" in df.columns else 1
-    n_first_label = (
-        df["first_label_index"].nunique() if "first_label_index" in df.columns else 1
-    )
-
+    if not _check_metric_inputs(df, response_col, category, metric):
+        return df
     logger.info(
-        f"Calculating {metric} for {focus_layer}: "
-        f"{n_samples} samples (from {n_first_label} classes) × {n_times} timesteps × {n_categories} categories × "
-        f"{n_params} parameter values × {n_seeds} seeds"
+        f"Calculating {metric} for {focus_layer}: {df[category].nunique()} "
+        f"categories × {df[parameter].nunique()} parameter values × "
+        f"{df['seed'].nunique() if 'seed' in df.columns else 1} seeds, each "
+        "from the mean trace over its samples"
     )
 
-    # Build groupby columns: category + sample identifier + seed (if available)
-    groupby_cols = [category]
-
-    # Use sample_index if available, otherwise fallback to first_label_index
-    if "sample_index" in df.columns:
-        groupby_cols.append("sample_index")
-        entity_col = "sample_index"
-    else:
-        groupby_cols.append("first_label_index")
-        entity_col = "first_label_index"
-
-    # Add seed to group by if available (metrics calculated separately per seed)
-    if "seed" in df.columns:
-        groupby_cols.append("seed")
-        has_seed = True
-    else:
-        has_seed = False
-
-    for group_key, group in df.groupby(groupby_cols):
-        # Unpack group_key based on what columns we grouped by
-        if has_seed:
-            cat_val, entity_val, seed_val = group_key
-            logger.debug(
-                f"Processing {metric}: category={cat_val}, {entity_col}={entity_val}, seed={seed_val}"
+    undefined = []
+    for key, group, times, traces, stimulus_on, dt in _metric_groups(
+        df, response_col, parameter, category, metric
+    ):
+        if metric == "peak_ratio" and key[-1] == 0:
+            continue  # interval=0 is a single pulse: no second peak
+        try:
+            value = _trace_metrics(
+                times, np.nanmean(traces, axis=0), stimulus_on, dt, metric
+            )[0]
+        except ValueError as e:
+            undefined.append((key, str(e)))
+            continue
+        if metric == "peak_ratio" and value == 0:
+            logger.warning(
+                f"peak_ratio=0 for {key}: <2 positive evoked peaks, or peaks "
+                f"<{PEAK_RATIO_MIN_SEPARATION_MS:g} ms apart"
             )
-        else:
-            cat_val, entity_val = group_key
-            logger.debug(
-                f"Processing {metric}: category={cat_val}, {entity_col}={entity_val}"
-            )
+        df.loc[group.index, metric_col] = value
 
-        # For each parameter value in this group, calculate the metric
-        for param_val in group[parameter].unique():
-            param_group = group[group[parameter] == param_val].sort_values(
-                "times_index"
-            )
-
-            if len(param_group) == 0 or response_col not in param_group.columns:
-                continue
-
-            try:
-                time_series_grouped = param_group.groupby("times_index")[
-                    response_col
-                ].mean()
-
-                # Get values in sorted order by times_index
-                time_series = time_series_grouped.sort_index().values
-
-                if len(time_series) == 0 or np.isnan(time_series).all():
-                    continue
-
-                # Convert to tensor (shape: [1, n_timepoints])
-                response_tensor = torch.from_numpy(
-                    np.array([time_series], dtype=np.float32)
-                )
-
-                # Calculate metric
-                if metric == "peak_ratio":
-                    if param_val == 0:
-                        # Skip interval=0 for peak_ratio (ill-defined with single/overlapping pulses)
-                        continue
-                    metric_value = peak_ratio(response_tensor, min_delay=5)[0].item()
-                    # Debug logging for peak_ratio
-                    if metric_value == 0:
-                        logger.info(
-                            f"peak_ratio={metric_value:.3f} for {parameter}={param_val}, {category}={cat_val}, "
-                            f"{entity_col}={entity_val}. Response shape: {response_tensor.shape}, "
-                            f"range: [{time_series.min():.3f}, {time_series.max():.3f}]"
-                        )
-                        logger.warning(
-                            f"peak_ratio=0 for {parameter}={param_val}, {category}={cat_val}, {entity_col}={entity_val}. "
-                            f"Possible causes: (1) <2 positive peaks, or (2) peaks <5 timesteps apart"
-                        )
-                elif metric == "peak_time":
-                    metric_value = peak_time(response_tensor)[0].item()
-                    if dt is not None:
-                        metric_value *= dt
-                elif metric == "peak_height":
-                    metric_value = peak_height(response_tensor)[0].item()
-                elif metric == "summed_response":
-                    # Sum over time (no normalization yet)
-                    metric_value = response_tensor.sum().item()
-                else:
-                    continue
-
-                # Store metric value for all rows in this param_group
-                df.loc[param_group.index, metric_col] = metric_value
-
-            except Exception as e:
-                logger.debug(
-                    f"Error calculating {metric} for param={param_val}, "
-                    f"category={cat_val}, entity={entity_val}: {e}"
-                )
-
-    # Post-process summed_response: normalize by max and optionally subtract baseline
-    if metric == "summed_response":
-        logger.info(
-            f"Normalizing {metric} for each (category, {entity_col}, seed) combination"
+    if undefined:
+        logger.warning(
+            f"{metric} is undefined for {len(undefined)} groups and left empty "
+            f"for them; first: {undefined[0][0]}: {undefined[0][1]}"
         )
 
-        # Group by category, entity, and seed (if available) to normalize across parameter values
-        norm_groupby_cols = [category, entity_col]
-        if "seed" in df.columns:
-            norm_groupby_cols.append("seed")
-
-        for norm_key, norm_group in df.groupby(norm_groupby_cols):
-            # Get all metric values for this combination
-            metric_values = norm_group[metric_col].dropna()
-
-            if len(metric_values) == 0:
-                continue
-
-            # Subtract minimum (baseline correction)
-            min_val = 0  # metric_values.min()
-            baseline_corrected = metric_values - min_val
-
-            # Normalize by maximum
-            max_val = baseline_corrected.max()
-
-            if max_val > 0:
-                normalized = baseline_corrected / max_val
-                df.loc[metric_values.index, metric_col] = normalized
-            else:
-                # All values at or below baseline
-                df.loc[metric_values.index, metric_col] = 0.0
-
+    if metric == "summed_response":
+        norm_cols = [category] + (["seed"] if "seed" in df.columns else [])
+        df[metric_col] = _normalize_summed(
+            df[metric_col], [df[c] for c in norm_cols]
+        ).values
     return df
+
+
+def metric_summary(df, focus_layer, parameter, category, metric):
+    """Mean and spread of a metric across seeds and across samples.
+
+    For each (category, parameter value):
+
+    - ``mean_over_seeds``, ``sd_over_seeds``, ``n_seeds``: from the per-seed
+      values of :func:`calculate_metrics` (metric of the sample-averaged
+      trace); the plotted error bars are the SE of these.
+    - ``mean_over_samples``, ``median_over_samples``, ``sd_over_samples``,
+      ``n_samples``: from the metric of every single sample's trace, pooled
+      over seeds. summed_response is normalized per sample (by its maximum
+      over parameter values). Per-sample peak ratios divide by the sample's
+      own first evoked peak, so weakly driven samples give extreme values;
+      the median is less sensitive to them than the mean.
+
+    Returns:
+        DataFrame with one row per (category, parameter value).
+    """
+    require_time_ms(df)
+    response_col = f"{focus_layer}_response_avg"
+    metric_col = f"{focus_layer}_{metric}"
+    if not _check_metric_inputs(df, response_col, category, metric):
+        return pd.DataFrame()
+    has_seed = "seed" in df.columns
+
+    per_seed = metric_table(
+        calculate_metrics(df, focus_layer, parameter, category, metric),
+        metric_col,
+        category,
+        parameter,
+    )
+
+    rows = []
+    for key, _, times, traces, stimulus_on, dt in _metric_groups(
+        df, response_col, parameter, category, metric
+    ):
+        if metric == "peak_ratio" and key[-1] == 0:
+            continue
+        try:
+            values = _trace_metrics(times, traces, stimulus_on, dt, metric)
+        except ValueError:
+            continue
+        for sample, value in enumerate(values):
+            rows.append(
+                {
+                    category: key[0],
+                    "seed": key[1] if has_seed else None,
+                    parameter: key[-1],
+                    "sample": sample,
+                    "value": value,
+                }
+            )
+    per_sample = pd.DataFrame(rows)
+    if per_sample.empty:
+        return pd.DataFrame()
+    if metric == "summed_response":
+        per_sample["value"] = _normalize_summed(
+            per_sample["value"],
+            [
+                per_sample[category],
+                per_sample["seed"].fillna(-1),
+                per_sample["sample"],
+            ],
+        ).values
+
+    seeds = per_seed.groupby([category, parameter], sort=False, observed=True)[
+        metric_col
+    ].agg(mean_over_seeds="mean", sd_over_seeds="std", n_seeds="count")
+    samples = per_sample.groupby([category, parameter], sort=False)["value"].agg(
+        mean_over_samples="mean",
+        median_over_samples="median",
+        sd_over_samples="std",
+        n_samples="count",
+    )
+    summary = seeds.join(samples, how="outer").reset_index()
+    summary.insert(2, "metric", metric)
+    summary.insert(3, "layer", focus_layer)
+    return summary
+
+
+def write_metric_summary(summary, output, focus_layer, metric):
+    """Write a :func:`metric_summary` table beside a figure.
+
+    The file is ``{figure stem}_{layer}_{metric}_summary.csv`` in the
+    figure's directory; it returns that path, or None for an empty table.
+    """
+    from pathlib import Path
+
+    if summary is None or summary.empty:
+        return None
+    output = Path(output)
+    path = output.with_name(f"{output.stem}_{focus_layer}_{metric}_summary.csv")
+    summary.to_csv(path, index=False)
+    logger.info(f"Metric summary written to {path}")
+    return path
+
+
+def tidy_metric_summary(summary, category, parameter, **labels):
+    """Give a :func:`metric_summary` table columns shared by every grouping.
+
+    The category and parameter columns are renamed to ``group_value`` and
+    ``parameter_value``, their names go to ``grouping`` and ``parameter``, and
+    each keyword becomes a constant column (e.g. ``experiment="interval"``),
+    so tables of different experiments and groupings concatenate.
+    """
+    if summary is None or summary.empty:
+        return pd.DataFrame()
+    tidy = summary.rename(
+        columns={category: "group_value", parameter: "parameter_value"}
+    )
+    tidy.insert(0, "grouping", category)
+    tidy.insert(1, "parameter", parameter)
+    for position, (name, value) in enumerate(labels.items()):
+        tidy.insert(position, name, value)
+    return tidy
+
+
+def metric_table(df, metric_col, category, parameter):
+    """One row per (category, seed, parameter value) with its metric value.
+
+    :func:`calculate_metrics` writes each group's value into every row of the
+    group; plotting those rows would weight every value by its row count and
+    shrink the error bars. Seaborn's error bars over this table are across
+    seeds.
+    """
+    cols = [category] + (["seed"] if "seed" in df.columns else []) + [parameter]
+    return (
+        df.dropna(subset=[metric_col])
+        .groupby(cols, as_index=False, sort=False, observed=True)[metric_col]
+        .first()
+    )
 
 
 def create_panel_a(
@@ -368,9 +531,7 @@ def create_panel_a(
     param_value,
     hue_values,
     colors,
-    dt,
     config,
-    time_offset: float = 0.0,
 ):
     """Create Panel A: Ridge plot for layers at middle parameter value."""
     plots_start = DYNAMICS_LAYOUT["plots_start"]
@@ -380,8 +541,6 @@ def create_panel_a(
 
     # Filter data for middle parameter value
     panel_data = _filter_data_for_column(df, parameter, param_value)
-    if dt is not None:
-        panel_data["time_ms"] = panel_data["times_index"] * dt + time_offset
 
     # Calculate layout parameters for ridge plots compatible with plot_responses
     panel_height = upper_top - upper_bottom
@@ -399,8 +558,6 @@ def create_panel_a(
         hue_key=category,
         hue_values=hue_values,
         colors=colors,
-        dt=dt or 1.0,
-        time_offset=time_offset,
         show_ylabel=False,  # We'll add custom y-label
         config=config,
         # Override layout parameters to position correctly in Panel A
@@ -421,12 +578,12 @@ def create_panel_a(
         if hasattr(ax, "get_xlim"):
             xlim = ax.get_xlim()
             # Set xlim to data range with no margins
-            ax.set_xlim(left=time_offset, right=xlim[1])
+            ax.set_xlim(left=0, right=xlim[1])
             # ax.margins(x=0)
 
     # Add custom Y-axis label for the panel
     exp_info = determine_experiment_info(parameter, config)
-    param_display = format_parameter_value(param_value, parameter, dt)
+    param_display = format_parameter_value(param_value, parameter)
     fig.text(
         x=DYNAMICS_LAYOUT["y_label_x_position"],
         y=(upper_top + upper_bottom) / 2,
@@ -449,21 +606,20 @@ def create_panel_b(
     param_values,
     hue_values,
     colors,
-    dt,
     config,
     normalize=False,
-    time_offset: float = 0.0,
 ):
-    """Create Panel B: Ridge plot for focus layer across all parameter values."""
+    """Create Panel B: Ridge plot for focus layer across all parameter values.
+
+    With ``normalize='max'``, each model (hue) is scaled by one factor across
+    all parameter values, so ridges stay comparable within a model.
+    """
     plots_start = DYNAMICS_LAYOUT["plots_start"]
     left_width = DYNAMICS_LAYOUT["left_plots_width"]
     lower_top = DYNAMICS_LAYOUT["lower_top"]
     lower_bottom = DYNAMICS_LAYOUT["lower_bottom"]
 
-    # Prepare data with time conversion and ensure we have the focus layer response
     panel_data = df.copy()
-    if dt is not None:
-        panel_data["time_ms"] = panel_data["times_index"] * dt + time_offset
 
     # Add focus layer response as the y-variable for each parameter subplot
     focus_response_col = f"{focus_layer}_response_avg"
@@ -490,8 +646,6 @@ def create_panel_b(
         hue_key=category,
         hue_values=hue_values,
         colors=colors,
-        dt=dt or 1.0,
-        time_offset=time_offset,
         show_ylabel=False,  # We'll add custom y-label
         config=config,
         # Override layout parameters to position correctly in Panel B
@@ -515,7 +669,7 @@ def create_panel_b(
         if hasattr(ax, "get_xlim"):
             xlim = ax.get_xlim()
             # Set xlim to data range with no margins
-            ax.set_xlim(left=time_offset, right=xlim[1])
+            ax.set_xlim(left=0, right=xlim[1])
 
     # Add custom Y-axis label
     layer_display = get_display_name(focus_layer, config) or focus_layer.upper()
@@ -565,7 +719,7 @@ def create_panel_c(fig):
 
 
 def create_panel_d(
-    fig, df, focus_layer, parameter, category, exp_info, hue_values, colors, dt, config
+    fig, df, focus_layer, parameter, category, exp_info, hue_values, colors, config
 ):
     """Create Panel D: Summary plot showing parameter effect on metrics."""
     plots_start = DYNAMICS_LAYOUT["plots_start"]
@@ -611,7 +765,6 @@ def create_panel_d(
             parameter=parameter,
             category=category,
             metric=metric,
-            dt=dt,
         )
 
     df[category] = df[category].astype(str)
@@ -619,7 +772,7 @@ def create_panel_d(
 
     if df[metric_col].notna().any():
         sns.lineplot(
-            data=df,
+            data=metric_table(df, metric_col, category, parameter),
             x=parameter,
             y=metric_col,
             ax=summary_ax,
@@ -628,7 +781,7 @@ def create_panel_d(
             hue_order=hue_values_str,
             palette=colors,
             legend=False,
-            errorbar="sd",
+            errorbar="se",  # across seeds
             err_style="bars",
             linewidth=RESPONSES_FORMATTING["linewidth_main"],
             alpha=RESPONSES_FORMATTING["alpha_line"],
@@ -646,10 +799,6 @@ def create_panel_d(
         if len(param_values_sorted) > 0:
             summary_ax.set_xlim(min(param_values_sorted), max(param_values_sorted))
         summary_ax.margins(y=0)
-
-        # Convert tick labels to ms if parameter needs dt conversion
-        if dt is not None and parameter.lower() in DT_CONVERT_PARAMS:
-            summary_ax.set_xticklabels([f"{int(x * dt)}" for x in param_values_sorted])
 
         summary_ax.grid(True, which="major", linestyle=":", alpha=0.3)
 
@@ -683,9 +832,8 @@ def create_panel_d(
             alpha=0.7,
         )
 
-    # Add unit to x-axis label if parameter was dt-converted
     xlabel = exp_info["full_label"]
-    if dt is not None and parameter.lower() in DT_CONVERT_PARAMS:
+    if is_ms_parameter(parameter):
         xlabel = f"{xlabel} (ms)"
     summary_ax.set_xlabel(xlabel, fontsize=RESPONSES_FORMATTING["fontsize_label"])
     summary_ax.set_ylabel(
@@ -709,16 +857,18 @@ def plot_unified_dynamics(
     category="interval",
     experiment=None,
     save_path=None,
-    dt=None,
-    time_offset: float = 0.0,
     config=None,
 ):
-    """Create unified 4-panel dynamics visualization."""
+    """Create unified 4-panel dynamics visualization.
+
+    ``df`` must carry ``time_ms`` (see ``load_result_data``).
+    """
     logger.info("=" * 60)
     logger.info("Starting unified dynamics plotting")
     logger.info("=" * 60)
 
     # Validate inputs
+    require_time_ms(df)
     if parameter not in df.columns:
         raise ValueError(f"Parameter column '{parameter}' not found")
     if category not in df.columns:
@@ -744,15 +894,9 @@ def plot_unified_dynamics(
     # Get colors using plot_responses function
     colors = _get_colors_for_dimension(hue_values, category, config)
 
-    # Select middle parameter value
-    middle_idx = len(param_values) // 2
-    middle_param_value = param_values[middle_idx]
+    # Select the middle parameter value that every category was run with
+    middle_param_value = shared_middle_value(df, parameter, category, param_values)
     logger.info(f"Using middle parameter value: {middle_param_value}")
-
-    # Convert time if needed
-    if dt is not None:
-        df = df.copy()
-        df["time_ms"] = df["times_index"] * dt + time_offset
 
     # Create figure
     fig = plt.figure(
@@ -775,9 +919,7 @@ def plot_unified_dynamics(
         middle_param_value,
         hue_values,
         colors,
-        dt,
         config,
-        time_offset=time_offset,
     )
 
     logger.info("Creating Panel B: Parameter variation")
@@ -790,9 +932,7 @@ def plot_unified_dynamics(
         param_values,
         hue_values,
         colors,
-        dt,
         config,
-        time_offset=time_offset,
     )
 
     logger.info("Creating Panel C: Empty panel")
@@ -808,7 +948,6 @@ def plot_unified_dynamics(
         exp_info,
         hue_values,
         colors,
-        dt,
         config,
     )
 
@@ -827,7 +966,6 @@ def plot_unified_dynamics(
         hue_values=hue_values,
         colors=colors,
         config=config,
-        dt=dt or 1.0,
         legend_bot=legend_bottom,
         # Override legend positioning for dynamics layout
         **(
@@ -878,31 +1016,15 @@ def main():
     parser.add_argument(
         "--focus-layer", type=str, default="V1", help="Layer to focus on"
     )
-    parser.add_argument("--dt", type=float, help="Time step in milliseconds")
-    parser.add_argument(
-        "--idle-timesteps",
-        type=int,
-        default=0,
-        help="Number of idle timesteps before recorded data (shifts time axis)",
-    )
     parser.add_argument("--palette", type=str, help="JSON color palette")
     parser.add_argument("--naming", type=str, help="JSON naming dict")
     parser.add_argument("--ordering", type=str, help="JSON ordering dict")
 
     args = parser.parse_args()
 
-    # Load and concatenate data
-    if len(args.data) > 1:
-        logger.info(f"Loading and concatenating data from {len(args.data)} files")
-        dfs = []
-        for i, path in enumerate(args.data):
-            logger.info(f"  Loading file {i+1}/{len(args.data)}: {path}")
-            dfs.append(pd.read_csv(path))
-        df = pd.concat(dfs, ignore_index=True)
-        logger.info(f"Concatenated total: {len(df)} rows")
-    else:
-        logger.info(f"Loading data from: {args.data[0]}")
-        df = pd.read_csv(args.data[0])
+    # Load data; every file gets its time base (dt, time_ms) from itself
+    df = load_result_data(args.data)
+    logger.info(f"Loaded {len(df)} rows from {len(args.data)} file(s)")
 
     # Load config
     config = load_config_from_args(
@@ -911,19 +1033,14 @@ def main():
         ordering_str=args.ordering,
     )
 
-    # Compute time offset from idle timesteps
-    time_offset = args.idle_timesteps * (args.dt if args.dt is not None else 1.0)
-
-    # Create plot
+    # Create plot; legacy step parameters are plotted by their ms columns
     plot_unified_dynamics(
         df=df,
         focus_layer=args.focus_layer,
-        parameter=args.parameter,
-        category=args.category,
+        parameter=ms_parameter_key(df, args.parameter),
+        category=ms_parameter_key(df, args.category),
         experiment=args.experiment,
         save_path=args.output,
-        dt=args.dt,
-        time_offset=time_offset,
         config=config,
     )
 

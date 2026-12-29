@@ -13,11 +13,12 @@ echo "slurm log directory: $slurm_logdir"
 # Ensure the log directory exists
 mkdir -p "$slurm_logdir"
 
-# Remove backslashes from arguments for the file name
-if [[ "$@" == *"/"* ]]; then
-    id=$(echo "$@" | tr '/' '-')
-else
-    id="$@"
+# The log file is named after the command, without slashes. A file name may
+# hold at most 255 bytes, so a long command keeps its first 120 characters
+# plus a hash of the whole command; the log's first lines hold it in full.
+id=$(printf '%s' "$*" | tr '/' '-')
+if (( ${#id} > 200 )); then
+    id="${id:0:120}_$(printf '%s' "$*" | md5sum | cut -c1-8)"
 fi
 
 # Use nohup to run the script in the background and redirect both stdout and stderr to the log file
